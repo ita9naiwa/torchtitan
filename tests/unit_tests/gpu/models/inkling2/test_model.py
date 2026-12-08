@@ -16,10 +16,12 @@ from torchtitan.models.inkling2 import build_model_config
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_bf16_compiled_decoder_matches_hf() -> None:
+@pytest.mark.parametrize("flavor", ["debug-small", "debug-mini"])
+def test_bf16_compiled_decoder_matches_hf(flavor: str) -> None:
     pytest.importorskip("transformers.models.inkling2")
     check_decoder_parity(
-        build_model_config("debug-small", parallelism=ParallelismConfig()),
-        hf_config("debug-small"),
+        build_model_config(flavor, parallelism=ParallelismConfig()),
+        hf_config(flavor),
+        amplify_logits=flavor == "debug-small",
         device="cuda",
     )

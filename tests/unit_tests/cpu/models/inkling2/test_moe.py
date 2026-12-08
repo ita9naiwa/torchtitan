@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import pytest
 import torch
 
 from torchtitan.config.parallelism import ParallelismConfig
@@ -11,11 +12,16 @@ from torchtitan.models.inkling2 import build_model_config
 from torchtitan.tools.utils import set_default_dtype
 
 
-def test_production_checkpoint_parameter_count():
+@pytest.mark.parametrize(
+    ("flavor", "num_parameters"),
+    [("2-small", 593_718_478_848), ("2-mini", 26_068_156_416)],
+)
+def test_production_checkpoint_parameter_count(flavor, num_parameters):
+    # Counts from the canonical text checkpoints: shared Mini layers only count once.
     with torch.device("meta"):
-        model = build_model_config("2-small", parallelism=ParallelismConfig()).build()
+        model = build_model_config(flavor, parallelism=ParallelismConfig()).build()
     assert (
-        sum(p.numel() for p in model.parameters() if p.requires_grad) == 593_718_478_848
+        sum(p.numel() for p in model.parameters() if p.requires_grad) == num_parameters
     )
 
 

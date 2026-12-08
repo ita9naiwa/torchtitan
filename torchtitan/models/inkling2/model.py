@@ -4,19 +4,25 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
 import torch
+import torch_remat as remat
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
+
+from torchtitan.models.base.model import FlopsEstimator
+from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.attention import (
     AttentionMetadataMap,
     FlexAttentionMetadata,
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, register_moe_load_balancing_hook
 from torchtitan.models.common.nn_modules import RMSNorm
@@ -25,7 +31,7 @@ from .attention import Inkling2Attention, short_convolution
 from .state_dict_adapter import Inkling2StateDictAdapter
 
 # T = tokens, D = hidden width, B = residual blocks, Q = learned queries,
-# K = convolution taps, V = output vocabulary.
+# K = convolution taps, G = message gate rank, V = output vocabulary.
 
 
 def _normalize(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -73,9 +79,42 @@ def _mix_blocks(
             (blocks_TBD, _normalize(partial_TD, eps).unsqueeze(1)), 1
         )
         # Broadcast queries over tokens and contract all blocks together: splitting
-        # off the partial block changes rounding in deep decoders.
+        # off the partial block changes rounding in deep or recurrent decoders.
         scores_TQB = (states_TBD @ query_QD.T.unsqueeze(0)).transpose(1, 2)
         return (scores_TQB * query_QD.size(-1) ** -0.5).softmax(-1) @ states_TBD
+
+
+class Inkling2MessageGate(Module):
+    """Mix one previous-pass message into a recurrent layer's input."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        down_proj: Linear.Config
+        forget_gate_proj: Linear.Config
+        message_gate_proj: Linear.Config
+        eps: float = 1e-6
+
+    def __init__(self, config: Config):
+        super().__init__()
+        self.down_proj = config.down_proj.build()
+        self.forget_gate_proj = config.forget_gate_proj.build().float()
+        self.message_gate_proj = config.message_gate_proj.build().float()
+        self.eps = config.eps
+
+    def forward(self, x_TD: torch.Tensor, message_TD: torch.Tensor) -> torch.Tensor:
+        inputs = torch.cat(
+            (_normalize(x_TD, self.eps), _normalize(message_TD, self.eps)), -1
+        )
+        gate_TG = self.down_proj(inputs.to(self.down_proj.weight.dtype))
+        remat.recompute_needs_tensor(gate_TG)
+        with torch.autocast(x_TD.device.type, enabled=False):
+            gate_TG = gate_TG.float()
+            forget_TD = self.forget_gate_proj(gate_TG)
+            gain_TD = self.message_gate_proj(gate_TG)
+            remat.recompute_needs_tensor(forget_TD, gain_TD)
+            return (
+                1 - forget_TD.tanh()
+            ) * x_TD.float() + gain_TD.tanh() * message_TD.float()
 
 
 class Inkling2Block(TransformerBlock):
@@ -88,6 +127,7 @@ class Inkling2Block(TransformerBlock):
         layer_idx: int
         block_size: int
         conv_kernel: int
+        message_gate: Inkling2MessageGate.Config | None = None
 
     def __init__(self, config: Config):
         super().__init__()
@@ -95,6 +135,16 @@ class Inkling2Block(TransformerBlock):
         self.attention_norm = config.attention_norm.build()
         self.ffn_norm = config.ffn_norm.build()
         self.feed_forward = config.feed_forward.build()
+        self.message_gates = (
+            ModuleDict(
+                {
+                    stream: config.message_gate.build()
+                    for stream in ("q", "k", "v", "mlp")
+                }
+            )
+            if config.message_gate is not None
+            else None
+        )
         self.is_boundary = config.layer_idx % config.block_size == 0
         self.eps = config.attention_norm.eps
         dim = config.attention_norm.normalized_shape
@@ -119,6 +169,7 @@ class Inkling2Block(TransformerBlock):
         positions_T: torch.Tensor,
         attention_metadata: AttentionMetadataMap,
         *,
+        messages_TQD: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -130,13 +181,21 @@ class Inkling2Block(TransformerBlock):
             else:
                 q_TD, k_TD, v_TD = sources_TQD.unbind(1)
 
+        if messages_TQD is not None:
+            assert self.message_gates is not None
+            q_TD = self.message_gates["q"](q_TD, messages_TQD[:, 0])
+            k_TD = self.message_gates["k"](k_TD, messages_TQD[:, 1])
+            v_TD = self.message_gates["v"](v_TD, messages_TQD[:, 2])
         q_TD = self.attention_norm(q_TD).to(x_TD.dtype)
-        if self.k_norm is None:
-            k_TD = v_TD = q_TD
-        else:
+        if self.k_norm is not None:
             assert self.v_norm is not None
             k_TD = self.k_norm(k_TD).to(x_TD.dtype)
             v_TD = self.v_norm(v_TD).to(x_TD.dtype)
+        elif messages_TQD is not None:
+            k_TD = self.attention_norm(k_TD).to(x_TD.dtype)
+            v_TD = self.attention_norm(v_TD).to(x_TD.dtype)
+        else:
+            k_TD = v_TD = q_TD
         attention_mask = attention_metadata[type(self.attention.inner_attention)]
         assert isinstance(attention_mask, FlexAttentionMetadata)
         attn_TD = self.attention(q_TD, k_TD, v_TD, positions_T, attention_mask)
@@ -151,6 +210,9 @@ class Inkling2Block(TransformerBlock):
         else:
             partial_TD = partial_TD + x_TD.float()
         mlp_TD = _mix_blocks(self.mlp_query, blocks_TBD, partial_TD, self.eps)[:, 0]
+        if messages_TQD is not None:
+            assert self.message_gates is not None
+            mlp_TD = self.message_gates["mlp"](mlp_TD, messages_TQD[:, 3])
         mlp_TD = self.feed_forward(
             self.ffn_norm(mlp_TD).to(x_TD.dtype),
             padding_mask_T=padding_mask,
@@ -198,6 +260,26 @@ class Inkling2(Decoder):
         self.eps = config.embed_norm.eps
         self.final_query = nn.Parameter(torch.empty(config.dim, dtype=torch.float32))
 
+    def _run_layers(
+        self,
+        h_TD: torch.Tensor,
+        blocks_TBD: torch.Tensor,
+        positions_T: torch.Tensor,
+        padding_mask: torch.Tensor | None,
+        denominator: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        for layer in self.layers.values():
+            h_TD, blocks_TBD = layer(
+                h_TD,
+                blocks_TBD,
+                positions_T,
+                attention_metadata,
+                padding_mask=padding_mask,
+                aux_loss_denominator=denominator,
+            )
+        return h_TD, blocks_TBD
+
     def forward_embeddings(
         self,
         h: torch.Tensor,
@@ -215,18 +297,14 @@ class Inkling2(Decoder):
             raise ValueError("Inkling 2 requires packed-document attention metadata.")
         h_TD = self.embed_norm(h)
         blocks_TBD = h_TD.unsqueeze(1)[:, :0]
-        denominator = (
-            None if aux_loss_denominators is None else aux_loss_denominators[0]
+        h_TD, blocks_TBD = self._run_layers(
+            h_TD,
+            blocks_TBD,
+            positions,
+            padding_mask,
+            None if aux_loss_denominators is None else aux_loss_denominators[0],
+            attention_metadata,
         )
-        for layer in self.layers.values():
-            h_TD, blocks_TBD = layer(
-                h_TD,
-                blocks_TBD,
-                positions,
-                attention_metadata,
-                padding_mask=padding_mask,
-                aux_loss_denominator=denominator,
-            )
         final_TD = _mix_blocks(self.final_query, blocks_TBD, h_TD, self.eps)[:, 0]
         final_TD = self._pre_lm_head_norm_and_gather(final_TD).to(h_TD.dtype)
         return final_TD if self._skip_lm_head else self.lm_head(final_TD)
@@ -236,3 +314,140 @@ class Inkling2(Decoder):
         cls, optimizers, model_parts, parallelism_context
     ) -> None:
         register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+
+
+@dataclass(kw_only=True, frozen=True)
+class Inkling2Loop:
+    """Visit the same layers in [start, end) on each pass."""
+
+    start: int
+    end: int
+    passes: int
+
+
+class Inkling2Mini(Inkling2):
+    """Recurrent Inkling 2 Mini with tied middle blocks, not copied decoder layers."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Inkling2.Config):
+        loop: Inkling2Loop
+
+        def __post_init__(self) -> None:
+            Inkling2.Config.__post_init__(self)
+            loop = self.loop
+            if not 0 < loop.start < loop.end <= len(self.layers) or loop.passes < 2:
+                raise ValueError(
+                    "Inkling 2 Mini needs a nonempty recurrent core and at least two passes"
+                )
+            for i, layer in enumerate(self.layers):
+                if (layer.message_gate is not None) != (loop.start <= i < loop.end):
+                    raise ValueError(
+                        "Only layers in the recurrent core require message gates"
+                    )
+            block_size = self.layers[loop.start].block_size
+            if loop.start % block_size or loop.end % block_size:
+                raise ValueError(
+                    "The recurrent core must start and end on residual block boundaries"
+                )
+
+        def build_flops_estimator(
+            self,
+            model: Module,
+            *,
+            seq_len: int,
+            excluded_submodules: tuple[Module | None, ...] = (),
+        ) -> FlopsEstimator:
+            assert isinstance(model, Inkling2Mini)
+            first_pass = Inkling2.Config.build_flops_estimator(
+                self,
+                model,
+                seq_len=seq_len,
+                excluded_submodules=excluded_submodules,
+            )
+            loop = self.loop
+            repeated = 0
+            # The base estimate counts every gate once. Gates are used on all
+            # passes except the first; all remaining core weights run every pass.
+            gate_flops = (
+                0 if model in excluded_submodules else 6 * model.message_query.numel()
+            )
+            for i in range(loop.start, loop.end):
+                block = model.layers[str(i)]
+                assert (
+                    isinstance(block, Inkling2Block) and block.message_gates is not None
+                )
+                repeated += active_parameter_flops_per_token(
+                    block,
+                    excluded_submodules=(*excluded_submodules, block.message_gates),
+                )
+                gate_flops += active_parameter_flops_per_token(
+                    block.message_gates, excluded_submodules=excluded_submodules
+                )
+            extra = repeated * (loop.passes - 1) + gate_flops * (loop.passes - 2)
+            core_attentions = [c.attention for c in self.layers[loop.start : loop.end]]
+
+            def estimate(batch: Mapping[str, Any]) -> int:
+                positions_T = batch["positions"][~batch["padding_mask"]]
+                attention = sum(config.flops(positions_T) for config in core_attentions)
+                return (
+                    first_pass(batch)
+                    + extra * positions_T.numel()
+                    + (loop.passes - 1) * attention
+                )
+
+            return estimate
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.loop = config.loop
+        self.message_query = nn.Parameter(
+            torch.empty(
+                self.loop.end - self.loop.start, 4, config.dim, dtype=torch.float32
+            )
+        )
+
+    def _run_layers(
+        self,
+        h_TD: torch.Tensor,
+        blocks_TBD: torch.Tensor,
+        positions_T: torch.Tensor,
+        padding_mask: torch.Tensor | None,
+        denominator: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        loop = self.loop
+        kwargs = {
+            "padding_mask": padding_mask,
+            "aux_loss_denominator": denominator,
+            "attention_metadata": attention_metadata,
+        }
+        for i in range(loop.start):
+            h_TD, blocks_TBD = self.layers[str(i)](
+                h_TD, blocks_TBD, positions_T, **kwargs
+            )
+        prelude_TD, prelude_TBD = h_TD, blocks_TBD
+        for step in range(loop.passes):
+            # The first block appended in the core is the shared prelude, not
+            # a message. Only completed core blocks and its final partial recur.
+            previous_TBD = blocks_TBD[:, prelude_TBD.size(1) + 1 :]
+            previous_TD = h_TD
+            h_TD, blocks_TBD = prelude_TD, prelude_TBD
+            for i in range(loop.start, loop.end):
+                messages_TQD = (
+                    _mix_blocks(
+                        self.message_query[i - loop.start],
+                        previous_TBD,
+                        previous_TD,
+                        self.eps,
+                    )
+                    if step
+                    else None
+                )
+                h_TD, blocks_TBD = self.layers[str(i)](
+                    h_TD, blocks_TBD, positions_T, messages_TQD=messages_TQD, **kwargs
+                )
+        for i in range(loop.end, len(self.layers)):
+            h_TD, blocks_TBD = self.layers[str(i)](
+                h_TD, blocks_TBD, positions_T, **kwargs
+            )
+        return h_TD, blocks_TBD

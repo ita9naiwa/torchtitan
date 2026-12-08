@@ -750,8 +750,10 @@ class FlexInnerAttention(InnerAttention):
                 compute_dq_write_order=_needs_dq_write_order(self.kernel_options),
             )
 
-    inductor_configs: ClassVar[dict[str, bool]] = {
+    inductor_configs: ClassVar[dict[str, bool | str]] = {
         "wrap_inductor_compiled_regions": True,
+        # Keep GEMMs inside a Flex compile region on ATen; Flex itself has no standalone GEMMs.
+        "max_autotune_gemm_backends": "ATEN",
         # Recommended workflow: run once with max_autotune=True to discover
         # good kernel_options, then set kernel_options explicitly in the config
         # and keep max_autotune disabled for faster compilation.
